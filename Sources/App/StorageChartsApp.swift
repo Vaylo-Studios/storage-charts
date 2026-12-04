@@ -14,7 +14,10 @@ struct StorageChartsApp: App {
             }
             .keyboardShortcut("r")
             Divider()
-            Button("Grant Full Disk Access...") { Permissions.openFullDiskAccessSettings() }
+            Button("Grant Full Disk Access...") {
+                delegate.store.watchForAccess()
+                Permissions.openFullDiskAccessSettings()
+            }
             Divider()
             Button("Quit Storage Charts") { NSApp.terminate(nil) }
                 .keyboardShortcut("q")
@@ -37,8 +40,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store.folderURL = URL(fileURLWithPath: args[i + 1])
             store.scope = .folder
         }
+        if args.contains("--without-access") { store.scanAnyway = true }
         notch = NotchController(store: store)
-        if args.contains("--expanded") {
+        if args.contains("--expanded") || store.consumeAccessGrantedSinceLastRun() {
             notch?.expand(pinned: true)
         }
     }

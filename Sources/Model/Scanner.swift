@@ -9,6 +9,24 @@ struct ScanProgress {
 /// Thread-safe running totals the UI polls while a scan is in flight.
 final class ScanCounter: @unchecked Sendable {
     private let lock = NSLock()
+    /// Folders not to open on this scan (private folders when the app has no
+    /// Full Disk Access). Set once, read from many tasks.
+    let locked: Set<String>
+    private var lockedHits: [String] = []
+
+    init(locked: Set<String> = []) {
+        self.locked = locked
+    }
+
+    func noteLocked(_ path: String) {
+        lock.lock(); lockedHits.append(path); lock.unlock()
+    }
+
+    var lockedSkipped: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return lockedHits.sorted()
+    }
+
     private var files = 0
     private var bytes: Int64 = 0
     private var current = ""
@@ -88,6 +106,10 @@ enum Scanner {
             var fileBytes: Int64 = 0
             for item in items {
                 if skip.contains(item.path) { continue }
+                if !counter.locked.isEmpty, counter.locked.contains(item.path) {
+                    counter.noteLocked(item.path)
+                    continue
+                }
                 guard let v = try? item.resourceValues(forKeys: keySet) else { continue }
                 if v.isSymbolicLink == true { continue }
                 if v.isDirectory == true {

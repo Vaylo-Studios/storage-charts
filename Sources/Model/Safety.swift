@@ -42,10 +42,41 @@ enum Permissions {
         return probes.contains { FileHandle(forReadingAtPath: $0) != nil }
     }
 
+    /// Opens the Full Disk Access list and shows the app in Finder beside it,
+    /// so it can be dragged straight into the list.
     static func openFullDiskAccessSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
             NSWorkspace.shared.open(url)
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+        }
+    }
+
+    /// Folders macOS guards with its own privacy prompt ("would like to
+    /// access your Desktop", "data from other apps", Apple Music, Photos and
+    /// so on). Without Full Disk Access the scanner never opens these, so the
+    /// app asks once, in its own window, instead of macOS asking per folder.
+    static let privateFolders: [String] = {
+        let h = NSHomeDirectory()
+        let lib = h + "/Library"
+        return [
+            h + "/Desktop", h + "/Documents", h + "/Downloads", h + "/Music", h + "/Pictures", h + "/Movies",
+            lib + "/Mobile Documents", lib + "/Containers", lib + "/Group Containers", lib + "/Daemon Containers",
+            lib + "/Mail", lib + "/Messages", lib + "/Safari", lib + "/Calendars", lib + "/Reminders",
+            lib + "/Photos", lib + "/HomeKit", lib + "/Cookies", lib + "/Accounts", lib + "/IdentityServices",
+            lib + "/Suggestions", lib + "/Biome", lib + "/Sharing", lib + "/Metadata/CoreSpotlight",
+            lib + "/Application Support/AddressBook", lib + "/Application Support/CallHistoryDB",
+            lib + "/Application Support/CallHistoryTransactions", lib + "/Application Support/MobileSync",
+            lib + "/Application Support/Knowledge", lib + "/Application Support/com.apple.TCC",
+            "/Library/Application Support/com.apple.TCC",
+        ]
+    }()
+
+    /// True when `url` is one of the private folders or inside one.
+    static func isInsidePrivateFolder(_ url: URL) -> Bool {
+        let p = url.standardizedFileURL.path
+        return privateFolders.contains { p == $0 || p.hasPrefix($0 + "/") }
     }
 }
 

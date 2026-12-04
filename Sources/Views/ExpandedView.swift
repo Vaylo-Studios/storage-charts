@@ -7,7 +7,7 @@ struct ExpandedView: View {
     var body: some View {
         VStack(spacing: 12) {
             HeaderBar(style: $style)
-            if !store.hasFullDiskAccess && !store.needsAccessFirst && store.scope != .folder { AccessBanner() }
+            if !store.hasFullDiskAccess && !store.needsAccessFirst && !store.lockedSkipped.isEmpty && !store.scanning { AccessBanner() }
 
             Group {
                 if store.root == nil && !store.scanning && store.needsAccessFirst {
@@ -144,27 +144,28 @@ private struct AccessBanner: View {
     @EnvironmentObject private var store: StorageStore
 
     var body: some View {
+        let names = store.lockedSkipped.prefix(3).map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
+        let more = store.lockedSkipped.count > 3 ? " and \(store.lockedSkipped.count - 3) more" : ""
         HStack(spacing: 10) {
             Image(systemName: "lock.fill").foregroundStyle(Theme.warning)
-            Text("Without Full Disk Access some folders read as empty and land in System Data.")
+            Text("Left out \(names)\(more). Turn on Full Disk Access to include them.")
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
             Spacer()
-            Button("Grant access") { Permissions.openFullDiskAccessSettings() }
-                .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Theme.accent)
-            Button("Check again") {
-                store.refreshVolume()
-                if store.hasFullDiskAccess { store.scan() }
+            Button("Turn on") {
+                store.watchForAccess()
+                Permissions.openFullDiskAccessSettings()
             }
             .buttonStyle(.plain)
-            .font(.system(size: 12))
-            .foregroundStyle(Theme.secondary)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Theme.accent)
         }
         .padding(.horizontal, 12)
         .frame(height: 32)
         .background(Theme.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .onAppear { store.watchForAccess() }
     }
 }
 
@@ -228,39 +229,84 @@ private struct ScanningView: View {
     }
 }
 
+/// The one place the app asks for access. macOS never shows its own
+/// per-folder prompts, because the scanner stays out of private folders
+/// until access is on.
 private struct AccessGate: View {
     @EnvironmentObject private var store: StorageStore
+    @State private var opened = false
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 16) {
             Image(systemName: "lock.shield")
                 .font(.system(size: 34, weight: .light))
                 .foregroundStyle(Theme.accent)
-            Text("Storage Charts needs Full Disk Access")
-                .font(.system(size: 18, weight: .semibold))
-            Text("To measure every folder, turn on Storage Charts in Privacy and Security, Full Disk Access. Without it, macOS asks about each protected folder and parts of the disk read as empty.")
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 460)
-            HStack(spacing: 10) {
-                Button("Open Settings") { Permissions.openFullDiskAccessSettings() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
-                Button("I turned it on") {
-                    store.refreshVolume()
-                    if store.hasFullDiskAccess { store.scan() }
-                }
-                Button("Scan a folder instead") { store.chooseFolder() }
+            VStack(spacing: 6) {
+                Text("Give Storage Charts Full Disk Access")
+                    .font(.system(size: 18, weight: .semibold))
+                Text("One switch lets it measure every folder, so macOS does not ask about Desktop, Music, Photos and other apps one at a time. Nothing leaves your Mac.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 470)
             }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Step(n: 1, text: "Click Open Settings below.")
+                Step(n: 2, text: "Drag Storage Charts from the Finder window into the list, or click + and pick it.")
+                Step(n: 3, text: "Turn its switch on. If macOS offers Quit and Reopen, click it.")
+            }
+            .frame(maxWidth: 420, alignment: .leading)
+
+            Button {
+                opened = true
+                store.watchForAccess()
+                Permissions.openFullDiskAccessSettings()
+            } label: {
+                Text(opened ? "Open Settings again" : "Open Settings")
+                    .frame(minWidth: 160)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Theme.accent)
             .controlSize(.large)
-            Button("Scan anyway") {
-                store.scanAnyway = true
-                store.scan()
+
+            if opened {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Waiting for the switch. The scan starts on its own.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.secondary)
+                }
+            }
+
+            HStack(spacing: 14) {
+                Button("Scan without it") {
+                    store.scanAnyway = true
+                    store.scan()
+                }
+                Text("Leaves private folders out.").foregroundStyle(Theme.tertiary)
             }
             .buttonStyle(.plain)
             .font(.system(size: 12))
-            .foregroundStyle(Theme.tertiary)
+            .foregroundStyle(Theme.secondary)
+        }
+        .onAppear { if opened { store.watchForAccess() } }
+    }
+
+    private struct Step: View {
+        let n: Int
+        let text: String
+        var body: some View {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text("\(n)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 20, height: 20)
+                    .background(Theme.surface, in: Circle())
+                Text(text)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

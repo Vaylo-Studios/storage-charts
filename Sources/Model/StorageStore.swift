@@ -50,12 +50,50 @@ final class StorageStore: ObservableObject {
         }
     }
 
-    /// Without Full Disk Access a disk or home scan walks into protected
-    /// folders and macOS asks about each one, so it waits for access first.
+    /// Without Full Disk Access the app shows its own access screen before
+    /// the first scan, instead of letting macOS ask about folder after folder.
     var needsAccessFirst: Bool {
-        !hasFullDiskAccess && scope != .folder && !scanAnyway
+        !hasFullDiskAccess && !scanAnyway
     }
     @Published var scanAnyway = false
+
+    /// Private folders the last scan left closed because access was off.
+    @Published private(set) var lockedSkipped: [String] = []
+
+    private var lockedForScan: Set<String> {
+        hasFullDiskAccess ? [] : Set(Permissions.privateFolders)
+    }
+
+    private var accessWatch: Timer?
+
+    /// Checks for Full Disk Access every second until it turns on, then
+    /// rescans on its own. Started when the access screen or banner shows.
+    func watchForAccess() {
+        guard !hasFullDiskAccess, accessWatch == nil else { return }
+        UserDefaults.standard.set(true, forKey: "awaitingAccess")
+        accessWatch = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkAccess() }
+        }
+    }
+
+    func checkAccess() {
+        let had = hasFullDiskAccess
+        hasFullDiskAccess = Permissions.hasFullDiskAccess
+        guard hasFullDiskAccess, !had else { return }
+        accessWatch?.invalidate()
+        accessWatch = nil
+        UserDefaults.standard.removeObject(forKey: "awaitingAccess")
+        show(Toast(message: "Full Disk Access is on. Scanning everything.", canUndo: false))
+        if !scanning { scan() }
+    }
+
+    /// True once, on the first launch after the user turned access on while
+    /// the app was waiting for it (macOS often relaunches the app for that).
+    func consumeAccessGrantedSinceLastRun() -> Bool {
+        guard UserDefaults.standard.bool(forKey: "awaitingAccess"), hasFullDiskAccess else { return false }
+        UserDefaults.standard.removeObject(forKey: "awaitingAccess")
+        return true
+    }
 
     func chooseFolder() {
         let panel = NSOpenPanel()
@@ -115,7 +153,8 @@ final class StorageStore: ObservableObject {
         undoStack.removeAll()
         refreshVolume()
 
-        let counter = ScanCounter()
+        let counter = ScanCounter(locked: lockedForScan)
+        lockedSkipped = []
         let scope = self.scope
         let url = scopeURL
         let name = scopeName
@@ -126,11 +165,13 @@ final class StorageStore: ObservableObject {
         scanTask = Task.detached(priority: .userInitiated) { [weak self] in
             let node = await Scanner.scan(url: url, name: name, skip: Scanner.defaultSkips, counter: counter)
             if Task.isCancelled { return }
-            await self?.finishScan(node, scope: scope)
+            let skipped = counter.lockedSkipped
+            await self?.finishScan(node, scope: scope, lockedSkipped: skipped)
         }
     }
 
-    private func finishScan(_ node: FileNode, scope: Scope) {
+    private func finishScan(_ node: FileNode, scope: Scope, lockedSkipped: [String]) {
+        self.lockedSkipped = lockedSkipped
         pollTimer?.invalidate()
         pollTimer = nil
         refreshVolume()
@@ -389,8 +430,9 @@ final class StorageStore: ObservableObject {
         let url = node.url
         let name = node.name
         let kind = node.kind
+        let locked = lockedForScan
         Task.detached(priority: .userInitiated) { [weak self] in
-            let fresh = await Scanner.scanDirectory(url, name: name, kind: kind, depth: 3, skip: Scanner.defaultSkips, counter: ScanCounter())
+            let fresh = await Scanner.scanDirectory(url, name: name, kind: kind, depth: 3, skip: Scanner.defaultSkips, counter: ScanCounter(locked: locked))
             await self?.apply(fresh, to: node, then: done)
         }
     }
