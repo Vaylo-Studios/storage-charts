@@ -214,6 +214,8 @@ final class StorageStore: ObservableObject {
     private var pendingDeep = Set<String>()
     private var applyingChanges = false
     private var saveWork: DispatchWorkItem?
+    private var processWork: DispatchWorkItem?
+    private var quickWinsWork: DispatchWorkItem?
 
     /// Shows this scope: the saved scan if there is a usable one (then only
     /// what changed is rescanned), otherwise a full scan.
@@ -278,6 +280,8 @@ final class StorageStore: ObservableObject {
     private func stopWatching() {
         watcher?.stop()
         watcher = nil
+        processWork?.cancel()
+        processWork = nil
         pendingShallow.removeAll()
         pendingDeep.removeAll()
         catchingUp = false
@@ -301,7 +305,20 @@ final class StorageStore: ObservableObject {
         for path in batch.shallow where isRelevant(path) { pendingShallow.insert(path) }
         if batch.lastEventId > lastEventId { lastEventId = batch.lastEventId }
         if batch.historyDone && pendingShallow.isEmpty && pendingDeep.isEmpty { catchingUp = false }
-        processPending()
+        // Replayed history is applied at once; live changes are gathered for a
+        // few seconds, since a whole disk changes constantly.
+        if catchingUp {
+            processPending()
+        } else if processWork == nil {
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.processWork = nil
+                    self?.processPending()
+                }
+            }
+            processWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+        }
     }
 
     private func isRelevant(_ path: String) -> Bool {
@@ -374,7 +391,9 @@ final class StorageStore: ObservableObject {
             guard let self else { return }
             self.applyingChanges = false
             self.updateSystemData()
-            self.afterChange()
+            self.refreshVolume()
+            self.revision += 1
+            self.scheduleQuickWins()
             self.scheduleSave()
             if self.pendingShallow.isEmpty && self.pendingDeep.isEmpty {
                 self.catchingUp = false
@@ -470,6 +489,21 @@ final class StorageStore: ObservableObject {
             root.size += hidden
         }
         root.sortChildren()
+    }
+
+    /// Finding Quick wins walks the whole tree, so live changes refresh it
+    /// at most every 30 seconds.
+    private func scheduleQuickWins() {
+        guard quickWinsWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.quickWinsWork = nil
+                if let root = self.root { self.quickWins = Cleanup.find(in: root) }
+            }
+        }
+        quickWinsWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: work)
     }
 
     private func scheduleSave() {
@@ -726,6 +760,9 @@ final class StorageStore: ObservableObject {
         parent.adjust(size: -node.size, items: -node.itemCount)
         if let focus, focus.isDescendant(of: node) { self.focus = parent }
         if let selected, selected.isDescendant(of: node) { self.selected = nil }
+        // Cut loose so queued change updates no longer see it as in the tree.
+        // Undo keeps its own reference to the parent.
+        node.parent = nil
     }
 
     /// Rescans one folder in place and fixes every total above it.

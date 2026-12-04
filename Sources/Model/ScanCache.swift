@@ -5,7 +5,7 @@ import Foundation
 /// A finished scan saved to disk, so the next launch shows results at once
 /// and only catches up on what changed since (see `ChangeWatcher`).
 struct SavedScan: Codable {
-    static let currentVersion = 1
+    static let currentVersion = 2
 
     var version = SavedScan.currentVersion
     var rootPath: String

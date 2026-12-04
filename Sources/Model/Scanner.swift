@@ -47,6 +47,15 @@ final class ScanCounter: @unchecked Sendable {
         return seenInodes.insert(key).inserted
     }
 
+    private var seenClones = Set<UInt64>()
+
+    /// True the first time a clone family is seen; its shared blocks are
+    /// counted then and never again.
+    func firstSighting(ofClone id: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return seenClones.insert(id).inserted
+    }
+
     func setCurrent(_ path: String) {
         lock.lock(); current = path; lock.unlock()
     }
@@ -72,9 +81,52 @@ enum Scanner {
         "/.nofollow", "/.resolve", "/.vol", "/.file",
     ]
 
+    /// The space a file adds to the total, or nil if it adds none (a hard
+    /// link already counted). APFS clones share their blocks: only the part
+    /// a clone does not share is its own, and the shared part is counted
+    /// once per clone family. Without this, apps that clone big bundles
+    /// (Chrome's code_sign_clone copies) read as hundreds of GB.
+    static func countedSize(_ item: URL, _ v: URLResourceValues, counter: ScanCounter) -> Int64? {
+        if (v.linkCount ?? 1) > 1, !counter.firstSighting(of: item.path) { return nil }
+        let size = Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
+        guard v.mayShareFileContent == true, let clone = cloneInfo(item.path) else { return size }
+        let own = min(max(clone.privateSize, 0), size)
+        return counter.firstSighting(ofClone: clone.id) ? size : own
+    }
+
+    /// Clone id and unshared byte count, from getattrlist.
+    private static func cloneInfo(_ path: String) -> (id: UInt64, privateSize: Int64)? {
+        var req = attrlist()
+        req.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        req.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+        req.forkattr = attrgroup_t(ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID)
+        var buf = [UInt8](repeating: 0, count: 64)
+        let rc = buf.withUnsafeMutableBytes { raw in
+            getattrlist(path, &req, raw.baseAddress, raw.count, UInt32(FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED))
+        }
+        guard rc == 0 else { return nil }
+        return buf.withUnsafeBytes { raw -> (UInt64, Int64)? in
+            // length (4), attribute_set_t (common, vol, dir, file, fork: 20),
+            // then the requested fork attrs in bit order.
+            let returnedFork = raw.loadUnaligned(fromByteOffset: 4 + 16, as: UInt32.self)
+            let want = UInt32(ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID)
+            guard returnedFork & want == want else { return nil }
+            let priv = raw.loadUnaligned(fromByteOffset: 24, as: Int64.self)
+            let id = raw.loadUnaligned(fromByteOffset: 32, as: UInt64.self)
+            return (id, priv)
+        }
+    }
+
+    static func plainPath(_ url: URL) -> String {
+        var p = url.path
+        while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
+        return p
+    }
+
     private static let keys: [URLResourceKey] = [
         .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey,
         .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .linkCountKey,
+        .isVolumeKey, .mayShareFileContentKey,
     ]
     private static let keySet = Set(keys)
 
@@ -109,19 +161,25 @@ enum Scanner {
             var fileCount = 0
             var fileBytes: Int64 = 0
             for item in items {
-                if skip.contains(item.path) { continue }
-                if !counter.locked.isEmpty, counter.locked.contains(item.path) {
-                    counter.noteLocked(item.path)
+                // Some entries come back with a trailing slash ("/.nofollow/").
+                let itemPath = plainPath(item)
+                if skip.contains(itemPath) { continue }
+                if !counter.locked.isEmpty, counter.locked.contains(itemPath) {
+                    counter.noteLocked(itemPath)
                     continue
                 }
                 guard let v = try? item.resourceValues(forKeys: keySet) else { continue }
+                // The listing prefetched these into a cache that would stay
+                // attached to every kept URL (hundreds of MB on a whole disk).
+                (item as NSURL).removeAllCachedResourceValues()
                 if v.isSymbolicLink == true { continue }
                 if v.isDirectory == true {
+                    // A mounted disk image or other volume: not this disk.
+                    if v.isVolume == true { continue }
                     l.dirs.append((item, v.isPackage == true))
                     continue
                 }
-                if (v.linkCount ?? 1) > 1, !counter.firstSighting(of: item.path) { continue }
-                let size = Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
+                guard let size = countedSize(item, v, counter: counter) else { continue }
                 fileCount += 1
                 fileBytes += size
                 if size >= minNodeSize {
@@ -179,6 +237,9 @@ enum Scanner {
         node.children = kept
         node.size = kept.reduce(0) { $0 + $1.size }
         node.itemCount = kept.reduce(0) { $0 + $1.itemCount }
+        // Zero-byte items (fully shared clones, empty files) get no row but
+        // still count.
+        if smallSize == 0 { node.itemCount += smallCount }
         node.sortChildren()
         return node
     }
@@ -207,11 +268,16 @@ enum Scanner {
                 return false
             }
             for item in items {
-                if defaultSkips.contains(item.path) { continue }
-                if !counter.locked.isEmpty, counter.locked.contains(item.path) { continue }
+                let itemPath = plainPath(item)
+                if defaultSkips.contains(itemPath) { continue }
+                if !counter.locked.isEmpty, counter.locked.contains(itemPath) { continue }
                 guard let v = try? item.resourceValues(forKeys: keySet) else { continue }
+                // The listing prefetched these into a cache that would stay
+                // attached to every kept URL (hundreds of MB on a whole disk).
+                (item as NSURL).removeAllCachedResourceValues()
                 if v.isSymbolicLink == true { continue }
                 if v.isDirectory == true {
+                    if v.isVolume == true { continue }
                     if existing.contains(item.lastPathComponent) {
                         r.reused.insert(item.lastPathComponent)
                     } else {
@@ -219,7 +285,7 @@ enum Scanner {
                     }
                     continue
                 }
-                let size = Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
+                guard let size = countedSize(item, v, counter: counter) else { continue }
                 if size >= minNodeSize {
                     r.fresh.append(FileNode(url: item, name: item.lastPathComponent, kind: .file, size: size, itemCount: 1))
                 } else {
