@@ -1,0 +1,440 @@
+import SwiftUI
+
+struct ExpandedView: View {
+    @EnvironmentObject private var store: StorageStore
+    @AppStorage("chartStyle") private var style: ChartStyle = .donut
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HeaderBar(style: $style)
+            if !store.hasFullDiskAccess && !store.needsAccessFirst && store.scope != .folder { AccessBanner() }
+
+            Group {
+                if store.root == nil && !store.scanning && store.needsAccessFirst {
+                    AccessGate()
+                } else if store.scanning {
+                    ScanningView()
+                } else if store.showingQuickWins {
+                    QuickWinsView()
+                } else if let focus = store.focus {
+                    let slices = SliceBuilder.slices(for: focus)
+                    VStack(spacing: 10) {
+                        Breadcrumb(focus: focus)
+                        HStack(alignment: .top, spacing: 18) {
+                            ChartView(style: style, focus: focus, slices: slices)
+                                .frame(width: 340)
+                                .id(style)
+                            ItemList(focus: focus, colors: SliceBuilder.colorMap(slices))
+                        }
+                    }
+                } else {
+                    EmptyStateView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            FooterBar()
+        }
+        .padding(.bottom, 16)
+        .foregroundStyle(Theme.text)
+    }
+}
+
+// MARK: Header
+
+private struct HeaderBar: View {
+    @EnvironmentObject private var store: StorageStore
+    @EnvironmentObject private var notch: NotchController
+    @Binding var style: ChartStyle
+
+    var body: some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(store.volume.name).font(.system(size: 14, weight: .semibold))
+                    Text("\(Bytes.format(store.volume.available)) free of \(Bytes.format(store.volume.total))")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.secondary)
+                        .monospacedDigit()
+                }
+                .lineLimit(1)
+                .fixedSize()
+                CapacityBar()
+                    .frame(width: 260, height: 6)
+            }
+
+            Spacer(minLength: 0)
+
+            Menu {
+                Button("Whole disk") { store.scope = .disk; store.scan() }
+                Button("Home folder") { store.scope = .home; store.scan() }
+                Divider()
+                Button("Choose folder...") { store.chooseFolder() }
+            } label: {
+                Text(store.title(for: store.scope)).font(.system(size: 12)).lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            HStack(spacing: 2) {
+                ForEach(ChartStyle.allCases) { s in
+                    IconButton(symbol: s.symbol, help: s.title, active: style == s && !store.showingQuickWins) {
+                        style = s
+                        store.showingQuickWins = false
+                    }
+                }
+            }
+            .padding(2)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            Button {
+                store.showingQuickWins.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                    Text("Quick wins")
+                }
+                .font(.system(size: 12, weight: .medium))
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(store.showingQuickWins ? Theme.accent : Theme.surface,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(store.root == nil)
+
+            IconButton(symbol: "arrow.clockwise", help: "Rescan") { store.scan() }
+                .disabled(store.scanning)
+            IconButton(symbol: "xmark", help: "Close (Esc)") { notch.collapse(force: true) }
+        }
+    }
+}
+
+/// The disk as one stacked bar, split the same way as the top-level chart.
+private struct CapacityBar: View {
+    @EnvironmentObject private var store: StorageStore
+
+    var body: some View {
+        GeometryReader { g in
+            let total = Double(max(store.volume.total, 1))
+            let parts: [ChartSlice] = store.root.map { SliceBuilder.slices(for: $0, limit: 8) } ?? []
+            let rootSize = Double(store.root?.size ?? 0)
+            let usedWidth = g.size.width * min(Double(store.volume.used) / total, 1)
+            HStack(spacing: 1) {
+                if parts.isEmpty {
+                    Rectangle().fill(Theme.accent).frame(width: usedWidth)
+                } else {
+                    ForEach(parts) { p in
+                        Rectangle().fill(p.color)
+                            .frame(width: max(usedWidth * Double(p.size) / max(rootSize, 1) - 1, 0))
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .background(Color.white.opacity(0.1))
+            .clipShape(Capsule())
+        }
+    }
+}
+
+private struct AccessBanner: View {
+    @EnvironmentObject private var store: StorageStore
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.fill").foregroundStyle(Theme.warning)
+            Text("Without Full Disk Access some folders read as empty and land in System Data.")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.secondary)
+            Spacer()
+            Button("Grant access") { Permissions.openFullDiskAccessSettings() }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.accent)
+            Button("Check again") {
+                store.refreshVolume()
+                if store.hasFullDiskAccess { store.scan() }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12))
+            .foregroundStyle(Theme.secondary)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 32)
+        .background(Theme.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+// MARK: Navigation
+
+private struct Breadcrumb: View {
+    @EnvironmentObject private var store: StorageStore
+    let focus: FileNode
+
+    var body: some View {
+        HStack(spacing: 4) {
+            IconButton(symbol: "chevron.left", help: "Up one level") { store.up() }
+                .disabled(focus.parent == nil)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(Array(focus.lineage.enumerated()), id: \.element.id) { i, node in
+                        if i > 0 {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Theme.tertiary)
+                        }
+                        Button(node.displayName) { store.drill(node) }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: node === focus ? .semibold : .regular))
+                            .foregroundStyle(node === focus ? Theme.text : Theme.secondary)
+                            .padding(.horizontal, 4)
+                    }
+                }
+            }
+            Spacer(minLength: 8)
+            Text("\(Bytes.format(focus.size)) in \(focus.itemCount.formatted()) items")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.tertiary)
+                .monospacedDigit()
+        }
+        .frame(height: 22)
+    }
+}
+
+// MARK: States
+
+private struct ScanningView: View {
+    @EnvironmentObject private var store: StorageStore
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ProgressView().controlSize(.large)
+            Text("Scanning \(store.title(for: store.scope).lowercased() == "whole disk" ? store.volume.name : store.title(for: store.scope))")
+                .font(.system(size: 18, weight: .semibold))
+            Text("\(store.progress.files.formatted()) files, \(Bytes.format(store.progress.bytes))")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.secondary)
+                .monospacedDigit()
+            Text(store.progress.currentPath)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(Theme.tertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 520)
+        }
+    }
+}
+
+private struct AccessGate: View {
+    @EnvironmentObject private var store: StorageStore
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "lock.shield")
+                .font(.system(size: 34, weight: .light))
+                .foregroundStyle(Theme.accent)
+            Text("Storage Charts needs Full Disk Access")
+                .font(.system(size: 18, weight: .semibold))
+            Text("To measure every folder, turn on Storage Charts in Privacy and Security, Full Disk Access. Without it, macOS asks about each protected folder and parts of the disk read as empty.")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 460)
+            HStack(spacing: 10) {
+                Button("Open Settings") { Permissions.openFullDiskAccessSettings() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
+                Button("I turned it on") {
+                    store.refreshVolume()
+                    if store.hasFullDiskAccess { store.scan() }
+                }
+                Button("Scan a folder instead") { store.chooseFolder() }
+            }
+            .controlSize(.large)
+            Button("Scan anyway") {
+                store.scanAnyway = true
+                store.scan()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12))
+            .foregroundStyle(Theme.tertiary)
+        }
+    }
+}
+
+private struct EmptyStateView: View {
+    @EnvironmentObject private var store: StorageStore
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("See what is filling your disk")
+                .font(.system(size: 18, weight: .semibold))
+            Button("Scan now") { store.scan() }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.accent)
+        }
+    }
+}
+
+// MARK: Footer: toasts and inline confirmations
+
+private struct FooterBar: View {
+    @EnvironmentObject private var store: StorageStore
+
+    var body: some View {
+        Group {
+            if let node = store.editingNoteFor {
+                NoteEditor(node: node)
+            } else if let node = store.pendingPermanentDelete {
+                ConfirmBar(
+                    message: "Delete \(node.displayName) (\(Bytes.format(node.size))) right away? It skips the Trash and cannot be undone.",
+                    action: "Delete", destructive: true
+                ) { store.deletePermanently(node) }
+            } else if store.confirmingCleanAll {
+                ConfirmBar(
+                    message: "Move all \(store.quickWins.count) rebuildable items to the Trash? Projects reinstall them on the next build.",
+                    action: "Move to Trash", destructive: false
+                ) { store.cleanAll() }
+            } else if store.confirmingEmptyTrash {
+                ConfirmBar(
+                    message: "Empty the Trash (\(Bytes.format(store.trashSize)))? Everything in it is deleted for good.",
+                    action: "Empty Trash", destructive: true
+                ) { store.emptyTrash() }
+            } else if let toast = store.toast {
+                HStack(spacing: 10) {
+                    Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(toast.isError ? Theme.danger : Theme.success)
+                    Text(toast.message).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    if toast.canUndo {
+                        Button("Undo") { store.undo() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                    }
+                }
+            } else if store.busy {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Working").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                    Spacer()
+                }
+            } else {
+                HStack {
+                    Text(hint).font(.system(size: 11)).foregroundStyle(Theme.tertiary)
+                    Spacer()
+                    if store.trashSize > 0 {
+                        Button("Trash holds \(Bytes.format(store.trashSize)). Empty it") {
+                            store.confirmingEmptyTrash = true
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.secondary)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 34)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .animation(.easeOut(duration: 0.15), value: store.toast)
+    }
+
+    private var hint: String {
+        "Click a slice to open it. Trash is one click and can be undone."
+    }
+}
+
+private struct ConfirmBar: View {
+    @EnvironmentObject private var store: StorageStore
+    let message: String
+    let action: String
+    let destructive: Bool
+    let perform: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(destructive ? Theme.danger : Theme.warning)
+            Text(message).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            Button("Cancel") { store.cancelInteraction() }
+                .buttonStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.secondary)
+            Button(action) { perform() }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .background(destructive ? Theme.danger : Theme.accent, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+    }
+}
+
+private struct NoteEditor: View {
+    @EnvironmentObject private var store: StorageStore
+    @EnvironmentObject private var notes: NotesStore
+    let node: FileNode
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "note.text").foregroundStyle(Theme.accent)
+            TextField("Note for \(node.displayName)", text: $text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .focused($focused)
+                .onSubmit(save)
+            Button("Cancel") { store.editingNoteFor = nil }
+                .buttonStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.secondary)
+            Button("Save", action: save)
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.accent)
+        }
+        .onAppear {
+            text = notes.text(for: node.path) ?? ""
+            DispatchQueue.main.async { focused = true }
+        }
+    }
+
+    private func save() {
+        notes.set(text, for: node.path)
+        store.editingNoteFor = nil
+    }
+}
+
+// MARK: Shared controls
+
+struct IconButton: View {
+    let symbol: String
+    let help: String
+    var active = false
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 26, height: 26)
+                .foregroundStyle(active ? Color.white : (enabled ? Theme.text : Theme.tertiary))
+                .background(
+                    active ? Theme.accent : (hovering && enabled ? Theme.surface : Color.clear),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(help)
+        .accessibilityLabel(help)
+    }
+}
