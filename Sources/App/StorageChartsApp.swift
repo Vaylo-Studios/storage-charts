@@ -46,4 +46,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             notch?.expand(pinned: true)
         }
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store.saveNow(wait: true)
+    }
 }

@@ -146,7 +146,7 @@ final class NotchController: ObservableObject {
         }
         panel.makeKeyAndOrderFront(nil)
         store.refreshVolume()
-        if store.root == nil && !store.scanning && !store.needsAccessFirst { store.scan() }
+        if store.root == nil && !store.scanning { store.open() }
     }
 
     func collapse(force: Bool) {

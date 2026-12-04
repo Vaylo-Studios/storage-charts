@@ -104,8 +104,7 @@ final class StorageStore: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
             folderURL = url
-            scope = .folder
-            scan()
+            switchScope(.folder)
         }
     }
     @Published private(set) var root: FileNode?
@@ -153,6 +152,8 @@ final class StorageStore: ObservableObject {
         undoStack.removeAll()
         refreshVolume()
 
+        stopWatching()
+        scanStartEventId = ChangeWatcher.currentEventId
         let counter = ScanCounter(locked: lockedForScan)
         lockedSkipped = []
         let scope = self.scope
@@ -193,6 +194,309 @@ final class StorageStore: ObservableObject {
         quickWins = Cleanup.find(in: node)
         revision += 1
         measureTrash()
+        scannedAt = Date()
+        lastEventId = scanStartEventId
+        saveNow()
+        startWatching(since: scanStartEventId)
+    }
+
+    // MARK: Remembering scans
+
+    /// When the last full scan of this scope ran.
+    @Published private(set) var scannedAt: Date?
+    /// Replaying changes made since the saved scan.
+    @Published private(set) var catchingUp = false
+
+    private var watcher: ChangeWatcher?
+    private var scanStartEventId: UInt64 = 0
+    private var lastEventId: UInt64 = 0
+    private var pendingShallow = Set<String>()
+    private var pendingDeep = Set<String>()
+    private var applyingChanges = false
+    private var saveWork: DispatchWorkItem?
+
+    /// Shows this scope: the saved scan if there is a usable one (then only
+    /// what changed is rescanned), otherwise a full scan.
+    func open() {
+        guard !scanning else { return }
+        if root != nil, root?.path == scopeURL.path { return }
+        if loadSaved() { return }
+        if needsAccessFirst {
+            root = nil
+            focus = nil
+            return
+        }
+        scan()
+    }
+
+    func switchScope(_ newScope: Scope) {
+        saveNow()
+        scope = newScope
+        stopWatching()
+        root = nil
+        focus = nil
+        selected = nil
+        open()
+    }
+
+    private func loadSaved() -> Bool {
+        let rootPath = scopeURL.path
+        guard let saved = ScanCache.load(rootPath: rootPath) else { return false }
+        refreshVolume()
+        guard saved.hadFullDiskAccess == hasFullDiskAccess,
+              saved.volumeUUID == ScanCache.volumeUUID(for: rootPath),
+              saved.eventId <= ChangeWatcher.currentEventId
+        else { return false }
+
+        let node = ScanCache.decode(saved.tree, url: URL(fileURLWithPath: rootPath, isDirectory: true))
+        if !hasFullDiskAccess { scanAnyway = true }
+        lockedSkipped = saved.lockedSkipped
+        root = node
+        focus = node
+        selected = nil
+        showingQuickWins = false
+        undoStack.removeAll()
+        scannedAt = saved.scannedAt
+        lastEventId = saved.eventId
+        updateSystemData()
+        quickWins = Cleanup.find(in: node)
+        revision += 1
+        measureTrash()
+        catchingUp = true
+        startWatching(since: saved.eventId)
+        NSLog("Storage Charts: loaded saved scan of %@ from %@, catching up on changes", rootPath, saved.scannedAt.description)
+        return true
+    }
+
+    private func startWatching(since eventId: UInt64) {
+        stopWatching()
+        watcher = ChangeWatcher(path: scopeURL.path, since: eventId) { [weak self] batch in
+            MainActor.assumeIsolated { self?.receive(batch) }
+        }
+    }
+
+    private func stopWatching() {
+        watcher?.stop()
+        watcher = nil
+        pendingShallow.removeAll()
+        pendingDeep.removeAll()
+        catchingUp = false
+    }
+
+    private func receive(_ batch: ChangeWatcher.Batch) {
+        guard root != nil, !scanning else { return }
+        if batch.needsFullScan {
+            scan()
+            return
+        }
+        let rootPath = scopeURL.path
+        for path in batch.deep where isRelevant(path) {
+            // Lost track at or above the scanned folder: only a full scan is safe.
+            if path == rootPath || rootPath.hasPrefix(path == "/" ? "/" : path + "/") {
+                scan()
+                return
+            }
+            pendingDeep.insert(path)
+        }
+        for path in batch.shallow where isRelevant(path) { pendingShallow.insert(path) }
+        if batch.lastEventId > lastEventId { lastEventId = batch.lastEventId }
+        if batch.historyDone && pendingShallow.isEmpty && pendingDeep.isEmpty { catchingUp = false }
+        processPending()
+    }
+
+    private func isRelevant(_ path: String) -> Bool {
+        let rootPath = scopeURL.path
+        guard rootPath == "/" || path == rootPath || path.hasPrefix(rootPath + "/") else { return false }
+        // Our own saved scans changing must not trigger more updates.
+        let own = ScanCache.directory.deletingLastPathComponent().path
+        if path == own || path.hasPrefix(own + "/") { return false }
+        if Scanner.defaultSkips.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) { return false }
+        if !hasFullDiskAccess && Permissions.isInsidePrivateFolder(URL(fileURLWithPath: path)) { return false }
+        return true
+    }
+
+    /// The deepest folder in the tree at or above `path`. Folders too small
+    /// to have their own node are covered by their nearest kept ancestor.
+    private func deepestNode(for path: String) -> FileNode? {
+        guard let root else { return nil }
+        let rootPath = root.path
+        var rest: Substring
+        if path == rootPath {
+            return root
+        } else if rootPath == "/" {
+            rest = path.dropFirst()
+        } else if path.hasPrefix(rootPath + "/") {
+            rest = path.dropFirst(rootPath.count + 1)
+        } else {
+            return nil
+        }
+        var cursor = root
+        for part in rest.split(separator: "/") {
+            guard let next = cursor.children.first(where: { $0.isContainer && $0.name == part }) else { break }
+            cursor = next
+        }
+        return cursor
+    }
+
+    /// Applies queued changes one folder at a time, deepest first, so each
+    /// parent is rebuilt from children that are already up to date.
+    private func processPending() {
+        guard !applyingChanges, !scanning, let root else { return }
+        if pendingShallow.isEmpty && pendingDeep.isEmpty { return }
+
+        var deepTargets: [FileNode] = []
+        for path in pendingDeep { if let n = deepestNode(for: path) { deepTargets.append(n) } }
+        var shallowTargets: [FileNode] = []
+        for path in pendingShallow { if let n = deepestNode(for: path) { shallowTargets.append(n) } }
+        pendingDeep.removeAll()
+        pendingShallow.removeAll()
+
+        // A deep rescan of a folder covers everything below it.
+        deepTargets = unique(deepTargets).filter { n in !deepTargets.contains { $0 !== n && n.isDescendant(of: $0) } }
+        shallowTargets = unique(shallowTargets).filter { n in
+            !deepTargets.contains { n === $0 || n.isDescendant(of: $0) }
+        }
+        let jobs: [(FileNode, Bool)] = (deepTargets.map { ($0, true) } + shallowTargets.map { ($0, false) })
+            .sorted { $0.0.lineage.count > $1.0.lineage.count }
+
+        applyingChanges = true
+        let locked = lockedForScan
+        Task { @MainActor [weak self] in
+            for (node, deep) in jobs {
+                guard let self, let current = self.root, current === root,
+                      node === current || node.isDescendant(of: current) else { break }
+                if deep {
+                    await self.rescanDeep(node, locked: locked)
+                } else {
+                    await self.rescanShallow(node, locked: locked)
+                }
+            }
+            guard let self else { return }
+            self.applyingChanges = false
+            self.updateSystemData()
+            self.afterChange()
+            self.scheduleSave()
+            if self.pendingShallow.isEmpty && self.pendingDeep.isEmpty {
+                self.catchingUp = false
+            } else {
+                self.processPending()
+            }
+        }
+    }
+
+    private func unique(_ nodes: [FileNode]) -> [FileNode] {
+        var seen = Set<ObjectIdentifier>()
+        return nodes.filter { seen.insert(ObjectIdentifier($0)).inserted }
+    }
+
+    private func rescanDeep(_ node: FileNode, locked: Set<String>) async {
+        let url = node.url, name = node.name, kind = node.kind
+        let fresh = await Task.detached(priority: .utility) {
+            await Scanner.scanDirectory(url, name: name, kind: kind, depth: 3, skip: Scanner.defaultSkips, counter: ScanCounter(locked: locked))
+        }.value
+        if fresh.unreadable && !FileManager.default.fileExists(atPath: url.path) {
+            removeVanished(node)
+        } else {
+            replaceChildren(of: node, with: fresh.children)
+        }
+    }
+
+    private func rescanShallow(_ node: FileNode, locked: Set<String>) async {
+        let url = node.url
+        let existing = Set(node.children.filter { $0.isContainer }.map(\.name))
+        let result = await Task.detached(priority: .utility) {
+            await Scanner.rescanShallow(url, keeping: existing, counter: ScanCounter(locked: locked))
+        }.value
+        if !result.exists {
+            removeVanished(node)
+            return
+        }
+        guard result.readable else { return }
+
+        var children = node.children.filter { $0.isContainer && result.reused.contains($0.name) }
+        children += result.fresh
+        var smallSize = result.smallSize
+        var smallCount = result.smallCount
+        children = children.filter { c in
+            if c.size >= Scanner.minNodeSize { return true }
+            smallSize += c.size
+            smallCount += max(c.itemCount, 1)
+            return false
+        }
+        if smallSize > 0 {
+            children.append(FileNode(url: url, name: "Smaller items", kind: .smallItems, size: smallSize, itemCount: smallCount))
+        }
+        replaceChildren(of: node, with: children)
+    }
+
+    private func replaceChildren(of node: FileNode, with children: [FileNode]) {
+        let newSize = children.reduce(Int64(0)) { $0 + $1.size }
+        let newCount = children.reduce(0) { $0 + $1.itemCount }
+        let sizeDelta = newSize - node.size
+        let itemDelta = newCount - node.itemCount
+        for c in children { c.parent = node }
+        node.children = children
+        node.size = newSize
+        node.itemCount = newCount
+        node.sortChildren()
+        node.parent?.adjust(size: sizeDelta, items: itemDelta)
+        if let focus, focus !== node, focus.isDescendant(of: node), !children.contains(where: { focus === $0 || focus.isDescendant(of: $0) }) {
+            self.focus = node
+        }
+        if let selected, selected.isDescendant(of: node), !children.contains(where: { selected === $0 || selected.isDescendant(of: $0) }) {
+            self.selected = nil
+        }
+    }
+
+    private func removeVanished(_ node: FileNode) {
+        guard node !== root else { return }
+        detach(node)
+    }
+
+    /// For a whole-disk scan, "System Data" is whatever the volume uses that
+    /// the walk could not see. Recomputed whenever totals change.
+    private func updateSystemData() {
+        guard scope == .disk, let root else { return }
+        let sys = root.children.first { $0.kind == .systemData }
+        let seen = root.size - (sys?.size ?? 0)
+        let hidden = max(volume.used - seen, 0)
+        if let sys {
+            root.size += hidden - sys.size
+            sys.size = hidden
+        } else if hidden > 0 {
+            let n = FileNode(url: URL(fileURLWithPath: "/System/Volumes"), name: "System Data", kind: .systemData, size: hidden, itemCount: 0)
+            n.parent = root
+            root.children.append(n)
+            root.size += hidden
+        }
+        root.sortChildren()
+    }
+
+    private func scheduleSave() {
+        saveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.saveNow() }
+        }
+        saveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+    }
+
+    /// `wait` writes before returning, for quitting.
+    func saveNow(wait: Bool = false) {
+        saveWork?.cancel()
+        guard let root, !scanning else { return }
+        let rootPath = root.path
+        let saved = SavedScan(
+            rootPath: rootPath, name: root.name, scannedAt: scannedAt ?? Date(),
+            eventId: lastEventId, volumeUUID: ScanCache.volumeUUID(for: rootPath),
+            hadFullDiskAccess: hasFullDiskAccess, lockedSkipped: lockedSkipped,
+            tree: ScanCache.encode(root)
+        )
+        if wait {
+            ScanCache.save(saved)
+        } else {
+            DispatchQueue.global(qos: .utility).async { ScanCache.save(saved) }
+        }
     }
 
     // MARK: Navigation

@@ -63,9 +63,13 @@ enum Scanner {
 
     /// Paths never walked. /System/Volumes holds the firmlinked data volume,
     /// which "/" already reaches through /Users, /Applications and friends,
-    /// so walking it would count everything twice.
+    /// so walking it would count everything twice. /.nofollow and /.resolve
+    /// are macOS views of the whole root filesystem (visible once the app
+    /// has Full Disk Access), and /.vol and /.file are lookup-by-id entries;
+    /// walking any of them counts the disk again.
     static let defaultSkips: Set<String> = [
         "/System/Volumes", "/Volumes", "/dev", "/net", "/home", "/automount",
+        "/.nofollow", "/.resolve", "/.vol", "/.file",
     ]
 
     private static let keys: [URLResourceKey] = [
@@ -177,5 +181,63 @@ enum Scanner {
         node.itemCount = kept.reduce(0) { $0 + $1.itemCount }
         node.sortChildren()
         return node
+    }
+
+    struct ShallowResult: Sendable {
+        var exists = true
+        var readable = true
+        /// Files over the size floor, plus folders that were new or too small
+        /// to have their own node before (scanned in full, they are cheap).
+        var fresh: [FileNode] = []
+        /// Names of existing child folders that are still there, kept as is.
+        var reused: Set<String> = []
+        var smallSize: Int64 = 0
+        var smallCount = 0
+    }
+
+    /// Re-reads one folder's own entries after a change inside it. Child
+    /// folders the tree already holds are kept untouched (their own changes
+    /// arrive as separate events), so a change in the home folder does not
+    /// mean rescanning the whole home folder.
+    static func rescanShallow(_ url: URL, keeping existing: Set<String>, counter: ScanCounter) async -> ShallowResult {
+        var r = ShallowResult()
+        var newDirs: [(URL, Bool)] = []
+        let ok: Bool = autoreleasepool {
+            guard let items = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: []) else {
+                return false
+            }
+            for item in items {
+                if defaultSkips.contains(item.path) { continue }
+                if !counter.locked.isEmpty, counter.locked.contains(item.path) { continue }
+                guard let v = try? item.resourceValues(forKeys: keySet) else { continue }
+                if v.isSymbolicLink == true { continue }
+                if v.isDirectory == true {
+                    if existing.contains(item.lastPathComponent) {
+                        r.reused.insert(item.lastPathComponent)
+                    } else {
+                        newDirs.append((item, v.isPackage == true))
+                    }
+                    continue
+                }
+                let size = Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
+                if size >= minNodeSize {
+                    r.fresh.append(FileNode(url: item, name: item.lastPathComponent, kind: .file, size: size, itemCount: 1))
+                } else {
+                    r.smallSize += size
+                    r.smallCount += 1
+                }
+            }
+            return true
+        }
+        if !ok {
+            r.readable = false
+            r.exists = FileManager.default.fileExists(atPath: url.path)
+            return r
+        }
+        for (u, pkg) in newDirs {
+            r.fresh.append(await scanDirectory(u, name: u.lastPathComponent, kind: pkg ? .package : .folder,
+                                               depth: 3, skip: defaultSkips, counter: counter))
+        }
+        return r
     }
 }

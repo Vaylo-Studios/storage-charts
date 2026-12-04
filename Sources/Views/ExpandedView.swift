@@ -66,8 +66,8 @@ private struct HeaderBar: View {
             Spacer(minLength: 0)
 
             Menu {
-                Button("Whole disk") { store.scope = .disk; store.scan() }
-                Button("Home folder") { store.scope = .home; store.scan() }
+                Button("Whole disk") { store.switchScope(.disk) }
+                Button("Home folder") { store.switchScope(.home) }
                 Divider()
                 Button("Choose folder...") { store.chooseFolder() }
             } label: {
@@ -169,6 +169,29 @@ private struct AccessBanner: View {
     }
 }
 
+/// "Live" once changes are being followed; how old the last full scan is
+/// on hover, since everything after it was applied as it happened.
+private struct ScanStatus: View {
+    @EnvironmentObject private var store: StorageStore
+
+    var body: some View {
+        if store.catchingUp {
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text("Catching up on changes")
+            }
+        } else if let at = store.scannedAt {
+            TimelineView(.periodic(from: .now, by: 60)) { _ in
+                HStack(spacing: 4) {
+                    Circle().fill(Theme.success).frame(width: 6, height: 6)
+                    Text("Live")
+                }
+                .help("Following changes as they happen. Last full scan \(at.formatted(.relative(presentation: .named))).")
+            }
+        }
+    }
+}
+
 // MARK: Navigation
 
 private struct Breadcrumb: View {
@@ -196,10 +219,13 @@ private struct Breadcrumb: View {
                 }
             }
             Spacer(minLength: 8)
-            Text("\(Bytes.format(focus.size)) in \(focus.itemCount.formatted()) items")
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.tertiary)
-                .monospacedDigit()
+            HStack(spacing: 6) {
+                Text("\(Bytes.format(focus.size)) in \(focus.itemCount.formatted()) items")
+                    .monospacedDigit()
+                ScanStatus()
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.tertiary)
         }
         .frame(height: 22)
     }
