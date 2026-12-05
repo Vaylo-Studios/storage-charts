@@ -87,6 +87,20 @@ struct ItemRow: View {
                         .foregroundStyle(Theme.tertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                } else if let deep = Hotspots.mostlyIn(node) {
+                    // Saves clicking down a chain of folders that each hold
+                    // most of the one above.
+                    Button {
+                        store.reveal(deep)
+                    } label: {
+                        Text("Mostly in \(Hotspots.relativePath(deep, from: node)), \(Bytes.format(deep.size))")
+                            .font(.system(size: 11))
+                            .foregroundStyle(hovering ? Theme.accent : Theme.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Jump straight to \(PathText.short(deep.path))")
                 }
             }
             Spacer(minLength: 6)

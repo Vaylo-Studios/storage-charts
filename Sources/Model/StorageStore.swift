@@ -118,6 +118,7 @@ final class StorageStore: ObservableObject {
     @Published var toast: Toast?
     @Published var pendingPermanentDelete: FileNode?
     @Published var showingQuickWins = false
+    @Published var showingLargest = false
     @Published var editingNoteFor: FileNode?
     @Published var confirmingCleanAll = false
     @Published var confirmingEmptyTrash = false
@@ -142,6 +143,7 @@ final class StorageStore: ObservableObject {
 
     func scan() {
         scanTask?.cancel()
+        refreshing = false
         pollTimer?.invalidate()
         scanning = true
         progress = ScanProgress()
@@ -149,6 +151,7 @@ final class StorageStore: ObservableObject {
         focus = nil
         selected = nil
         showingQuickWins = false
+        showingLargest = false
         undoStack.removeAll()
         refreshVolume()
 
@@ -200,14 +203,50 @@ final class StorageStore: ObservableObject {
         startWatching(since: scanStartEventId)
     }
 
+    /// macOS lost track of changes somewhere in the scanned tree (it drops
+    /// events when a burst, like emptying a big Trash, outruns it). Rescans
+    /// everything in the background and swaps the result in, keeping the
+    /// current view, instead of blanking the screen for a full scan.
+    private func refreshAll() {
+        guard root != nil, !scanning, !refreshing else { return }
+        NSLog("Storage Charts: change log lost events, rechecking in the background")
+        stopWatching()
+        refreshing = true
+        scanStartEventId = ChangeWatcher.currentEventId
+        let counter = ScanCounter(locked: lockedForScan)
+        let scope = self.scope
+        let url = scopeURL
+        let name = scopeName
+        scanTask = Task.detached(priority: .utility) { [weak self] in
+            let node = await Scanner.scan(url: url, name: name, skip: Scanner.defaultSkips, counter: counter)
+            if Task.isCancelled { return }
+            let skipped = counter.lockedSkipped
+            await self?.finishRefresh(node, scope: scope, lockedSkipped: skipped)
+        }
+    }
+
+    private func finishRefresh(_ node: FileNode, scope: Scope, lockedSkipped: [String]) {
+        guard refreshing, scope == self.scope else { return }
+        let focusPath = focus?.path
+        let selectedPath = selected?.path
+        refreshing = false
+        finishScan(node, scope: scope, lockedSkipped: lockedSkipped)
+        undoStack.removeAll()
+        if let focusPath, let match = deepestNode(for: focusPath) { focus = match.canDrill ? match : (match.parent ?? node) }
+        if let selectedPath, let match = deepestNode(for: selectedPath), match.path == selectedPath { selected = match }
+    }
+
     // MARK: Remembering scans
 
     /// When the last full scan of this scope ran.
     @Published private(set) var scannedAt: Date?
     /// Replaying changes made since the saved scan.
     @Published private(set) var catchingUp = false
+    /// Rescanning in the background while the last result stays on screen.
+    @Published private(set) var refreshing = false
 
     private var watcher: ChangeWatcher?
+    private var watchGeneration = 0
     private var scanStartEventId: UInt64 = 0
     private var lastEventId: UInt64 = 0
     private var pendingShallow = Set<String>()
@@ -257,6 +296,7 @@ final class StorageStore: ObservableObject {
         focus = node
         selected = nil
         showingQuickWins = false
+        showingLargest = false
         undoStack.removeAll()
         scannedAt = saved.scannedAt
         lastEventId = saved.eventId
@@ -272,12 +312,19 @@ final class StorageStore: ObservableObject {
 
     private func startWatching(since eventId: UInt64) {
         stopWatching()
+        watchGeneration += 1
+        let generation = watchGeneration
         watcher = ChangeWatcher(path: scopeURL.path, since: eventId) { [weak self] batch in
-            MainActor.assumeIsolated { self?.receive(batch) }
+            MainActor.assumeIsolated {
+                // Batches already in flight when a watcher stopped are dropped.
+                guard let self, self.watchGeneration == generation else { return }
+                self.receive(batch)
+            }
         }
     }
 
     private func stopWatching() {
+        watchGeneration += 1
         watcher?.stop()
         watcher = nil
         processWork?.cancel()
@@ -288,16 +335,16 @@ final class StorageStore: ObservableObject {
     }
 
     private func receive(_ batch: ChangeWatcher.Batch) {
-        guard root != nil, !scanning else { return }
+        guard root != nil, !scanning, !refreshing else { return }
         if batch.needsFullScan {
-            scan()
+            refreshAll()
             return
         }
         let rootPath = scopeURL.path
         for path in batch.deep where isRelevant(path) {
             // Lost track at or above the scanned folder: only a full scan is safe.
             if path == rootPath || rootPath.hasPrefix(path == "/" ? "/" : path + "/") {
-                scan()
+                refreshAll()
                 return
             }
             pendingDeep.insert(path)
@@ -541,6 +588,21 @@ final class StorageStore: ObservableObject {
         selected = nil
         hoveredKey = nil
         showingQuickWins = false
+        showingLargest = false
+    }
+
+    /// Shows `node` highlighted inside its folder's chart.
+    func reveal(_ node: FileNode, loose: Bool = false) {
+        showingLargest = false
+        showingQuickWins = false
+        hoveredKey = nil
+        if loose || node.parent == nil {
+            focus = node
+            selected = nil
+        } else {
+            focus = node.parent
+            selected = node
+        }
     }
 
     func up() {

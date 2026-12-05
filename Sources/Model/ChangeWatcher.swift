@@ -22,6 +22,7 @@ final class ChangeWatcher {
     }
 
     private var stream: FSEventStreamRef?
+    private let queue = DispatchQueue(label: "com.vaylostudios.storagecharts.changes")
     private let handler: (Batch) -> Void
 
     init(path: String, since: FSEventStreamEventId, handler: @escaping (Batch) -> Void) {
@@ -40,16 +41,21 @@ final class ChangeWatcher {
         let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagWatchRoot)
         stream = FSEventStreamCreate(nil, callback, &context, [path] as CFArray, since, 2.0, flags)
         if let stream {
-            FSEventStreamSetDispatchQueue(stream, .main)
+            // Off the main thread, so a busy UI never makes macOS drop events
+            // (which would force a full recheck).
+            FSEventStreamSetDispatchQueue(stream, queue)
             FSEventStreamStart(stream)
         }
     }
 
     func stop() {
         guard let stream else { return }
-        FSEventStreamStop(stream)
-        FSEventStreamInvalidate(stream)
-        FSEventStreamRelease(stream)
+        // On the stream's own queue, so no callback is running meanwhile.
+        queue.sync {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
         self.stream = nil
     }
 
@@ -78,7 +84,8 @@ final class ChangeWatcher {
                 batch.shallow.append(path)
             }
         }
-        handler(batch)
+        let handler = self.handler
+        DispatchQueue.main.async { handler(batch) }
     }
 
     /// Events on the data volume can arrive under its real mount point;

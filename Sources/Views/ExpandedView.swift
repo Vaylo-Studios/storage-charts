@@ -14,6 +14,8 @@ struct ExpandedView: View {
                     AccessGate()
                 } else if store.scanning {
                     ScanningView()
+                } else if store.showingLargest {
+                    LargestView()
                 } else if store.showingQuickWins {
                     QuickWinsView()
                 } else if let focus = store.focus {
@@ -81,35 +83,54 @@ private struct HeaderBar: View {
 
             HStack(spacing: 2) {
                 ForEach(ChartStyle.allCases) { s in
-                    IconButton(symbol: s.symbol, help: s.title, active: style == s && !store.showingQuickWins) {
+                    IconButton(symbol: s.symbol, help: s.title, active: style == s && !store.showingQuickWins && !store.showingLargest) {
                         style = s
                         store.showingQuickWins = false
+                        store.showingLargest = false
                     }
                 }
             }
             .padding(2)
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-            Button {
-                store.showingQuickWins.toggle()
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "sparkles")
-                    Text("Quick wins")
-                }
-                .font(.system(size: 12, weight: .medium))
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(store.showingQuickWins ? Theme.accent : Theme.surface,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            ModeButton(symbol: "list.number", title: "Largest", active: store.showingLargest) {
+                store.showingQuickWins = false
+                store.showingLargest.toggle()
             }
-            .buttonStyle(.plain)
-            .disabled(store.root == nil)
+            .help("Every place the space sits, biggest first")
+            ModeButton(symbol: "sparkles", title: "Quick wins", active: store.showingQuickWins) {
+                store.showingLargest = false
+                store.showingQuickWins.toggle()
+            }
 
             IconButton(symbol: "arrow.clockwise", help: "Rescan") { store.scan() }
                 .disabled(store.scanning)
             IconButton(symbol: "xmark", help: "Close (Esc)") { notch.collapse(force: true) }
         }
+    }
+}
+
+private struct ModeButton: View {
+    @EnvironmentObject private var store: StorageStore
+    let symbol: String
+    let title: String
+    let active: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                Text(title)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(active ? Theme.accent : Theme.surface,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(store.root == nil || store.scanning)
     }
 }
 
@@ -175,7 +196,13 @@ private struct ScanStatus: View {
     @EnvironmentObject private var store: StorageStore
 
     var body: some View {
-        if store.catchingUp {
+        if store.refreshing {
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text("Rechecking")
+            }
+            .help("macOS lost track of some changes, so the disk is being rechecked in the background. The numbers update when it finishes.")
+        } else if store.catchingUp {
             HStack(spacing: 4) {
                 ProgressView().controlSize(.mini)
                 Text("Catching up on changes")
