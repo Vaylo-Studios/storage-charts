@@ -50,7 +50,16 @@ final class NotchController: ObservableObject {
             .environmentObject(store.notes)
         let hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = []
-        panel.contentView = hosting
+        // The hosting view sits inside a plain container rather than being
+        // the window's content view. As the content view, SwiftUI animates
+        // the window to fit its content after every layout, which re-grew
+        // the panel to full size right after it closed and left it stuck
+        // on screen. Nested, it cannot touch the window frame.
+        let container = NSView(frame: panel.contentRect(forFrameRect: panel.frame))
+        hosting.frame = container.bounds
+        hosting.autoresizingMask = [.width, .height]
+        container.addSubview(hosting)
+        panel.contentView = container
 
         measure()
         place()
@@ -80,6 +89,18 @@ final class NotchController: ObservableObject {
         if let m = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] _ in
             Task { @MainActor in self?.collapse(force: true) }
         }) { monitors.append(m) }
+
+        // Any other app coming forward (a click on its window, the desktop,
+        // the Dock, Command-Tab) closes it as well, independent of event
+        // monitors.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            Task { @MainActor in self?.collapse(force: true) }
+        }
 
         // Escape closes it too.
         if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
