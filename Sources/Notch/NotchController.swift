@@ -128,7 +128,7 @@ final class NotchController: ObservableObject {
     // MARK: Expand and collapse
 
     var isPinned: Bool {
-        pinnedByUser || store.editingNoteFor != nil || store.pendingPermanentDelete != nil || store.confirmingCleanAll
+        pinnedByUser || store.editingNoteFor != nil || store.pendingPermanentDelete != nil || store.confirmingCleanAll || store.confirmingEmptyTrash || store.pendingConfirm != nil
     }
 
     func expand(pinned: Bool) {

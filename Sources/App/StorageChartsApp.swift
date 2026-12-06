@@ -5,23 +5,26 @@ struct StorageChartsApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        MenuBarExtra("Storage Charts", systemImage: "chart.pie.fill") {
-            Button("Open Storage Charts") { delegate.notch?.expand(pinned: true) }
-                .keyboardShortcut("o")
-            Button("Rescan") {
-                delegate.store.scan()
-                delegate.notch?.expand(pinned: true)
+        // The panel under the notch is the whole app; this scene only
+        // provides the menu bar commands while it is frontmost.
+        Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .newItem) {
+                    Button("Show Storage Charts") { delegate.notch?.expand(pinned: true) }
+                        .keyboardShortcut("o")
+                    Button("Rescan") {
+                        delegate.store.scan()
+                        delegate.notch?.expand(pinned: true)
+                    }
+                    .keyboardShortcut("r")
+                }
+                CommandGroup(replacing: .appSettings) {
+                    Button("Grant Full Disk Access...") {
+                        delegate.store.watchForAccess()
+                        Permissions.openFullDiskAccessSettings()
+                    }
+                }
             }
-            .keyboardShortcut("r")
-            Divider()
-            Button("Grant Full Disk Access...") {
-                delegate.store.watchForAccess()
-                Permissions.openFullDiskAccessSettings()
-            }
-            Divider()
-            Button("Quit Storage Charts") { NSApp.terminate(nil) }
-                .keyboardShortcut("q")
-        }
     }
 }
 
@@ -31,7 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var notch: NotchController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        NSApp.setActivationPolicy(.regular)
         let args = ProcessInfo.processInfo.arguments
         if let i = args.firstIndex(of: "--scope"), i + 1 < args.count, args[i + 1] == "home" {
             store.scope = .home
@@ -41,10 +44,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store.scope = .folder
         }
         if args.contains("--without-access") { store.scanAnyway = true }
-        notch = NotchController(store: store)
-        if args.contains("--expanded") || store.consumeAccessGrantedSinceLastRun() {
-            notch?.expand(pinned: true)
+        if let i = args.firstIndex(of: "--mode"), i + 1 < args.count, let m = ViewMode(rawValue: args[i + 1]) {
+            store.mode = m
         }
+        notch = NotchController(store: store)
+        _ = store.consumeAccessGrantedSinceLastRun()
+        // Opening the app, from the Dock or anywhere else, opens the panel.
+        notch?.expand(pinned: true)
+    }
+
+    /// A click on the Dock icon while running opens the panel straight away.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        notch?.expand(pinned: true)
+        return false
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if notch?.expanded == false { notch?.expand(pinned: true) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

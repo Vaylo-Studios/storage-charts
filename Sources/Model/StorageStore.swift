@@ -14,6 +14,32 @@ private struct TrashRecord {
     let node: FileNode
     let parent: FileNode?
     let contentsOnly: Bool
+    /// More items trashed in the same step, as when uninstalling an app.
+    var others: [(node: FileNode, parent: FileNode?)] = []
+    var label: String? = nil
+}
+
+/// The main area of the panel.
+enum ViewMode: String, CaseIterable, Identifiable {
+    case chart, apps, folders, files, quickWins
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .chart: return "Chart"
+        case .apps: return "Apps"
+        case .folders: return "Folders"
+        case .files: return "Files"
+        case .quickWins: return "Quick Wins"
+        }
+    }
+}
+
+/// An inline confirmation in the footer.
+struct PendingConfirm {
+    let message: String
+    let action: String
+    let destructive: Bool
+    let perform: () -> Void
 }
 
 @MainActor
@@ -117,8 +143,8 @@ final class StorageStore: ObservableObject {
     @Published private(set) var revision = 0
     @Published var toast: Toast?
     @Published var pendingPermanentDelete: FileNode?
-    @Published var showingQuickWins = false
-    @Published var showingLargest = false
+    @Published var mode: ViewMode = .chart
+    @Published var pendingConfirm: PendingConfirm?
     @Published var editingNoteFor: FileNode?
     @Published var confirmingCleanAll = false
     @Published var confirmingEmptyTrash = false
@@ -150,8 +176,6 @@ final class StorageStore: ObservableObject {
         root = nil
         focus = nil
         selected = nil
-        showingQuickWins = false
-        showingLargest = false
         undoStack.removeAll()
         refreshVolume()
 
@@ -295,8 +319,6 @@ final class StorageStore: ObservableObject {
         root = node
         focus = node
         selected = nil
-        showingQuickWins = false
-        showingLargest = false
         undoStack.removeAll()
         scannedAt = saved.scannedAt
         lastEventId = saved.eventId
@@ -587,14 +609,12 @@ final class StorageStore: ObservableObject {
         focus = node
         selected = nil
         hoveredKey = nil
-        showingQuickWins = false
-        showingLargest = false
+        mode = .chart
     }
 
     /// Shows `node` highlighted inside its folder's chart.
     func reveal(_ node: FileNode, loose: Bool = false) {
-        showingLargest = false
-        showingQuickWins = false
+        mode = .chart
         hoveredKey = nil
         if loose || node.parent == nil {
             focus = node
@@ -625,9 +645,101 @@ final class StorageStore: ObservableObject {
         pendingPermanentDelete = nil
         confirmingCleanAll = false
         confirmingEmptyTrash = false
+        pendingConfirm = nil
+    }
+
+    // MARK: Breakdown
+
+    private var breakdownStamp: (Int, ObjectIdentifier)?
+    private var cachedBreakdown = Breakdown()
+
+    /// Apps, folders and files, rebuilt only when the tree changed.
+    var breakdown: Breakdown {
+        guard let root else { return Breakdown() }
+        let stamp = (revision, ObjectIdentifier(root))
+        if breakdownStamp == nil || breakdownStamp! != stamp {
+            cachedBreakdown = BreakdownBuilder.build(root: root)
+            breakdownStamp = stamp
+        }
+        return cachedBreakdown
     }
 
     // MARK: Deleting
+
+    /// Moves several items to the Trash as one undoable step.
+    func trashAll(_ nodes: [FileNode], label: String) {
+        let nodes = nodes.filter { isDeletable($0) }
+        guard !nodes.isEmpty, !busy else { return }
+        busy = true
+        let urls = nodes.map(\.url)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var results: [URL?] = []
+            for url in urls {
+                var out: NSURL?
+                if (try? FileManager.default.trashItem(at: url, resultingItemURL: &out)) != nil {
+                    results.append((out as URL?) ?? url)
+                } else {
+                    results.append(nil)
+                }
+            }
+            await self?.didTrashAll(nodes, results: results, label: label)
+        }
+    }
+
+    private func didTrashAll(_ nodes: [FileNode], results: [URL?], label: String) {
+        busy = false
+        var moves: [(from: URL, to: URL)] = []
+        var done: [(node: FileNode, parent: FileNode?)] = []
+        var freed: Int64 = 0
+        for (node, result) in zip(nodes, results) {
+            guard let to = result else { continue }
+            moves.append((node.url, to))
+            done.append((node, node.parent))
+            freed += node.size
+            detach(node)
+        }
+        let failed = nodes.count - done.count
+        if let first = done.first {
+            undoStack.append(TrashRecord(moves: moves, node: first.node, parent: first.parent, contentsOnly: false,
+                                         others: Array(done.dropFirst()), label: label))
+            trashSize += freed
+            var message = "Moved \(label) to the Trash, \(Bytes.format(freed))"
+            if failed > 0 { message += ". \(failed) item\(failed == 1 ? " was" : "s were") locked." }
+            show(Toast(message: message, canUndo: true, isError: failed > 0))
+        } else {
+            show(Toast(message: "Could not move \(label) to the Trash", canUndo: false, isError: true))
+        }
+        afterChange()
+    }
+
+    /// Deletes simulators whose iOS version is no longer installed, the same
+    /// as `xcrun simctl delete unavailable`.
+    func removeUnusedSimulators(_ devices: FileNode) {
+        pendingConfirm = nil
+        guard !busy else { return }
+        busy = true
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            p.arguments = ["simctl", "delete", "unavailable"]
+            var ok = false
+            if (try? p.run()) != nil { p.waitUntilExit(); ok = p.terminationStatus == 0 }
+            await self?.didRemoveSimulators(devices, ok: ok)
+        }
+    }
+
+    private func didRemoveSimulators(_ devices: FileNode, ok: Bool) {
+        busy = false
+        guard ok else {
+            show(Toast(message: "Could not remove simulators. Is Xcode installed?", canUndo: false, isError: true))
+            return
+        }
+        let before = devices.size
+        refresh(devices) { [weak self] in
+            let freed = max(before - devices.size, 0)
+            self?.show(Toast(message: freed > 0 ? "Removed unused simulators, \(Bytes.format(freed)) freed" : "No unused simulators to remove", canUndo: false))
+        }
+    }
 
     func isDeletable(_ node: FileNode) -> Bool {
         node.isReal && node !== root && !Protected.isProtected(node.url)
@@ -765,16 +877,20 @@ final class StorageStore: ObservableObject {
         }
         if record.contentsOnly {
             refresh(record.node)
-        } else if let parent = record.parent, failed == 0 {
-            record.node.parent = parent
-            parent.children.append(record.node)
-            parent.adjust(size: record.node.size, items: record.node.itemCount)
-            trashSize = max(trashSize - record.node.size, 0)
+        } else if failed == 0 {
+            for (node, parent) in [(record.node, record.parent)] + record.others.map({ ($0.node, $0.parent) }) {
+                guard let parent else { continue }
+                node.parent = parent
+                parent.children.append(node)
+                parent.sortChildren()
+                parent.adjust(size: node.size, items: node.itemCount)
+                trashSize = max(trashSize - node.size, 0)
+            }
         }
         if failed > 0 {
             show(Toast(message: "Could not put back \(failed) item\(failed == 1 ? "" : "s")", canUndo: false, isError: true))
         } else {
-            show(Toast(message: "Put back \(record.node.displayName)", canUndo: false))
+            show(Toast(message: "Put back \(record.label ?? record.node.displayName)", canUndo: false))
         }
         afterChange()
     }

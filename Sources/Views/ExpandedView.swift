@@ -14,9 +14,13 @@ struct ExpandedView: View {
                     AccessGate()
                 } else if store.scanning {
                     ScanningView()
-                } else if store.showingLargest {
-                    LargestView()
-                } else if store.showingQuickWins {
+                } else if store.root != nil && store.mode == .apps {
+                    AppsView()
+                } else if store.root != nil && store.mode == .folders {
+                    BigItemsView(files: false)
+                } else if store.root != nil && store.mode == .files {
+                    BigItemsView(files: true)
+                } else if store.root != nil && store.mode == .quickWins {
                     QuickWinsView()
                 } else if let focus = store.focus {
                     let slices = SliceBuilder.slices(for: focus)
@@ -50,87 +54,92 @@ private struct HeaderBar: View {
     @Binding var style: ChartStyle
 
     var body: some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(store.volume.name).font(.system(size: 14, weight: .semibold))
-                    Text("\(Bytes.format(store.volume.available)) free of \(Bytes.format(store.volume.total))")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.secondary)
-                        .monospacedDigit()
-                }
-                .lineLimit(1)
-                .fixedSize()
-                CapacityBar()
-                    .frame(width: 260, height: 6)
-            }
-
-            Spacer(minLength: 0)
-
-            Menu {
-                Button("Whole disk") { store.switchScope(.disk) }
-                Button("Home folder") { store.switchScope(.home) }
-                Divider()
-                Button("Choose folder...") { store.chooseFolder() }
-            } label: {
-                Text(store.title(for: store.scope)).font(.system(size: 12)).lineLimit(1)
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-
-            HStack(spacing: 2) {
-                ForEach(ChartStyle.allCases) { s in
-                    IconButton(symbol: s.symbol, help: s.title, active: style == s && !store.showingQuickWins && !store.showingLargest) {
-                        style = s
-                        store.showingQuickWins = false
-                        store.showingLargest = false
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(store.volume.name).font(.system(size: 14, weight: .semibold))
+                        Text("\(Bytes.format(store.volume.available)) free of \(Bytes.format(store.volume.total))")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
                     }
+                    .lineLimit(1)
+                    .fixedSize()
+                    CapacityBar().frame(width: 260, height: 6)
+                }
+
+                Spacer(minLength: 0)
+
+                Picker("Scope", selection: Binding(
+                    get: { store.scope == .folder ? StorageStore.Scope.folder : store.scope },
+                    set: { new in
+                        if new == .folder { DispatchQueue.main.async { store.chooseFolder() } } else { store.switchScope(new) }
+                    })) {
+                    Text("Whole Disk").tag(StorageStore.Scope.disk)
+                    Text("Home Folder").tag(StorageStore.Scope.home)
+                    Divider()
+                    Text(store.scope == .folder ? store.title(for: .folder) : "Choose Folder...").tag(StorageStore.Scope.folder)
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+
+                Button { store.scan() } label: { Image(systemName: "arrow.clockwise") }
+                    .help("Rescan (Command-R)")
+                    .keyboardShortcut("r")
+                    .disabled(store.scanning)
+
+                Menu {
+                    Button("Rescan") { store.scan() }
+                        .disabled(store.scanning)
+                    if store.trashSize > 0 {
+                        Button("Empty Trash (\(Bytes.format(store.trashSize)))...") { store.confirmingEmptyTrash = true }
+                    }
+                    Divider()
+                    Button(store.hasFullDiskAccess ? "Full Disk Access Is On" : "Grant Full Disk Access...") {
+                        store.watchForAccess()
+                        Permissions.openFullDiskAccessSettings()
+                    }
+                    .disabled(store.hasFullDiskAccess)
+                    Divider()
+                    Button("Close Panel") { notch.collapse(force: true) }
+                    Button("Quit Storage Charts") { NSApp.terminate(nil) }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("More")
+
+                Button { notch.collapse(force: true) } label: { Image(systemName: "xmark") }
+                    .help("Close (Esc)")
+            }
+            .controlSize(.regular)
+
+            HStack(spacing: 12) {
+                Picker("View", selection: $store.mode) {
+                    ForEach(ViewMode.allCases) { m in Text(m.title).tag(m) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .disabled(store.root == nil || store.scanning)
+
+                Spacer(minLength: 0)
+
+                if store.mode == .chart {
+                    Picker("Chart style", selection: $style) {
+                        ForEach(ChartStyle.allCases) { s in
+                            Image(systemName: s.symbol).help(s.title).tag(s)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
                 }
             }
-            .padding(2)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-            ModeButton(symbol: "list.number", title: "Largest", active: store.showingLargest) {
-                store.showingQuickWins = false
-                store.showingLargest.toggle()
-            }
-            .help("Every place the space sits, biggest first")
-            ModeButton(symbol: "sparkles", title: "Quick wins", active: store.showingQuickWins) {
-                store.showingLargest = false
-                store.showingQuickWins.toggle()
-            }
-
-            IconButton(symbol: "arrow.clockwise", help: "Rescan") { store.scan() }
-                .disabled(store.scanning)
-            IconButton(symbol: "xmark", help: "Close (Esc)") { notch.collapse(force: true) }
         }
-    }
-}
-
-private struct ModeButton: View {
-    @EnvironmentObject private var store: StorageStore
-    let symbol: String
-    let title: String
-    let active: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: symbol)
-                Text(title)
-            }
-            .font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(active ? Theme.accent : Theme.surface,
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .disabled(store.root == nil || store.scanning)
     }
 }
 
@@ -387,6 +396,8 @@ private struct FooterBar: View {
         Group {
             if let node = store.editingNoteFor {
                 NoteEditor(node: node)
+            } else if let c = store.pendingConfirm {
+                ConfirmBar(message: c.message, action: c.action, destructive: c.destructive, perform: c.perform)
             } else if let node = store.pendingPermanentDelete {
                 ConfirmBar(
                     message: "Delete \(node.displayName) (\(Bytes.format(node.size))) right away? It skips the Trash and cannot be undone.",
@@ -443,7 +454,12 @@ private struct FooterBar: View {
     }
 
     private var hint: String {
-        "Click a slice to open it. Trash is one click and can be undone."
+        switch store.mode {
+        case .chart: return "Click a slice to open it. Trash is one click and can be undone."
+        case .apps: return "Uninstall and Clear Caches move items to the Trash, so both can be undone."
+        case .folders, .files: return "Right-click a row for more. Trash is one click and can be undone."
+        case .quickWins: return "Everything here rebuilds on its own when needed."
+        }
     }
 }
 
