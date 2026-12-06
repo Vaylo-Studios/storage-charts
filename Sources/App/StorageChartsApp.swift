@@ -32,9 +32,10 @@ struct StorageChartsApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = StorageStore()
     var notch: NotchController?
+    private var statusItem: NSStatusItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
+        NSApp.setActivationPolicy(.accessory)
         let args = ProcessInfo.processInfo.arguments
         if let i = args.firstIndex(of: "--scope"), i + 1 < args.count, args[i + 1] == "home" {
             store.scope = .home
@@ -48,19 +49,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store.mode = m
         }
         notch = NotchController(store: store)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = NSImage(systemSymbolName: "chart.pie.fill", accessibilityDescription: "Storage Charts")
+        item.button?.target = self
+        item.button?.action = #selector(togglePanel)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        statusItem = item
         _ = store.consumeAccessGrantedSinceLastRun()
         // Opening the app, from the Dock or anywhere else, opens the panel.
         notch?.expand(pinned: true)
+    }
+
+    /// The menu bar icon opens the panel straight away; the menu lives inside it.
+    @objc private func togglePanel() {
+        guard let notch else { return }
+        if notch.expanded { notch.collapse(force: true) } else { notch.expand(pinned: true) }
     }
 
     /// A click on the Dock icon while running opens the panel straight away.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         notch?.expand(pinned: true)
         return false
-    }
-
-    func applicationDidBecomeActive(_ notification: Notification) {
-        if notch?.expanded == false { notch?.expand(pinned: true) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
