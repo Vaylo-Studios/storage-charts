@@ -8,7 +8,7 @@ A macOS app from Vaylo Studios that lives in the notch. Hover the notch (or the 
 - Four chart styles: donut, sunburst, treemap and bars.
 - Click any slice to drill into it. A breadcrumb and back button take you up again.
 - Move anything to the Trash in one click, with undo. Delete Immediately is there too, with a confirmation.
-- Quick wins finds `node_modules`, `.next`, Xcode DerivedData, Pods and cache folders that rebuild on their own, and clears them all at once.
+- Overview, the first screen, splits the whole disk into plain areas (build files, caches, simulators, Android, AI models, apps, app data, media, Downloads, iCloud, Mail, system) with the size of each, what it is, how to cut it down, and the biggest items inside. Build files and caches, which rebuild on their own, clear in one click, and everything goes to the Trash so it can be undone.
 - Notes on any file or folder, saved locally, so you remember why that 40 GB folder is there.
 - Shows System Data (snapshots, swap, purgeable space) as its own slice, so the total matches what macOS reports.
 - Protects the folders macOS and your account depend on. They are locked in the UI.

@@ -43,8 +43,10 @@ struct NotchRootView: View {
 
                 if notch.expanded {
                     ExpandedView()
-                        .padding(.top, notch.notchSize.height + 4)
-                        .padding(.horizontal, 16)
+                        .padding(.top, notch.notchSize.height + 8)
+                        // The top corners curve in by 16pt, so this leaves
+                        // about 22pt of black on each side of the content.
+                        .padding(.horizontal, 38)
                         .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
                 }
             }

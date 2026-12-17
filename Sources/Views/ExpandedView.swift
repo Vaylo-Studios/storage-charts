@@ -20,8 +20,8 @@ struct ExpandedView: View {
                     BigItemsView(files: false)
                 } else if store.root != nil && store.mode == .files {
                     BigItemsView(files: true)
-                } else if store.root != nil && store.mode == .quickWins {
-                    QuickWinsView()
+                } else if store.root != nil && store.mode == .overview {
+                    OverviewView()
                 } else if let focus = store.focus {
                     let slices = SliceBuilder.slices(for: focus)
                     VStack(spacing: 10) {
@@ -41,7 +41,7 @@ struct ExpandedView: View {
 
             FooterBar()
         }
-        .padding(.bottom, 16)
+        .padding(.bottom, 20)
         .foregroundStyle(Theme.text)
     }
 }
@@ -447,9 +447,9 @@ private struct FooterBar: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 34)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 14)
+        .frame(height: 36)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .animation(.easeOut(duration: 0.15), value: store.toast)
     }
 
@@ -458,7 +458,7 @@ private struct FooterBar: View {
         case .chart: return "Click a slice to open it. Trash is one click and can be undone."
         case .apps: return "Uninstall and Clear Caches move items to the Trash, so both can be undone."
         case .folders, .files: return "Right-click a row for more. Trash is one click and can be undone."
-        case .quickWins: return "Everything here rebuilds on its own when needed."
+        case .overview: return "Click an area to see what is in it and how to cut it down. Trash can be undone."
         }
     }
 }

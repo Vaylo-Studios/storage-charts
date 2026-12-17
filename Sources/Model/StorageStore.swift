@@ -21,15 +21,15 @@ private struct TrashRecord {
 
 /// The main area of the panel.
 enum ViewMode: String, CaseIterable, Identifiable {
-    case chart, apps, folders, files, quickWins
+    case overview, apps, folders, files, chart
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .overview: return "Overview"
         case .chart: return "Chart"
         case .apps: return "Apps"
         case .folders: return "Folders"
         case .files: return "Files"
-        case .quickWins: return "Quick Wins"
         }
     }
 }
@@ -143,7 +143,7 @@ final class StorageStore: ObservableObject {
     @Published private(set) var revision = 0
     @Published var toast: Toast?
     @Published var pendingPermanentDelete: FileNode?
-    @Published var mode: ViewMode = .chart
+    @Published var mode: ViewMode = .overview
     @Published var pendingConfirm: PendingConfirm?
     @Published var editingNoteFor: FileNode?
     @Published var confirmingCleanAll = false
@@ -662,6 +662,20 @@ final class StorageStore: ObservableObject {
             breakdownStamp = stamp
         }
         return cachedBreakdown
+    }
+
+    private var overviewStamp: (Int, ObjectIdentifier)?
+    private var cachedOverview = Overview()
+
+    /// The disk split into areas, rebuilt only when the tree changed.
+    var overview: Overview {
+        guard let root else { return Overview() }
+        let stamp = (revision, ObjectIdentifier(root))
+        if overviewStamp == nil || overviewStamp! != stamp {
+            cachedOverview = OverviewBuilder.build(root: root)
+            overviewStamp = stamp
+        }
+        return cachedOverview
     }
 
     // MARK: Deleting
